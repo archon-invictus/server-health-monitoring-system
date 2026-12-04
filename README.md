@@ -41,7 +41,7 @@ From this machine:
 ```
 $ shms collect --count 1 --quiet && shms status
 
-host      : cybronium
+host      : web01
 health    : 71/100 (degraded)
   [OK      ] cpu_percent           10.35%      10.4 is within limits (warning at 80)
   [OK      ] mem_percent           56.68%      56.7 is within limits (warning at 85)
