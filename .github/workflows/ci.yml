@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check src tests
+
+      - name: Test
+        run: pytest -q
+
+  live:
+    # Exercises the real /proc path on a real machine.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Collect a sample
+        run: |
+          shms --db /tmp/shms.db --host-label ci collect --count 1 --quiet
+          shms --db /tmp/shms.db --host-label ci status | tee /tmp/status.txt
+          grep -q "cpu_percent" /tmp/status.txt || { echo "::error::cpu not collected"; exit 1; }
+          grep -q "disk_percent" /tmp/status.txt || { echo "::error::disk not collected"; exit 1; }
+          echo "sample collected with cpu and disk"
+
+      - name: A second sample must not duplicate alerts
+        run: |
+          before=$(shms --db /tmp/shms.db --host-label ci alerts | grep -c . || true)
+          shms --db /tmp/shms.db --host-label ci collect --count 1 --quiet
+          after=$(shms --db /tmp/shms.db --host-label ci alerts | grep -c . || true)
+          echo "alerts before=$before after=$after"
+          test "$after" -le "$((before + 1))" || { echo "::error::alerts multiplied"; exit 1; }
+          echo "hysteresis held across runs"
+
+      - name: Reports are generated
+        run: |
+          shms --db /tmp/shms.db --host-label ci report --format md,json --out /tmp/reports
+          test -f "$(ls /tmp/reports/*.md | head -1)"
+          test -f "$(ls /tmp/reports/*.json | head -1)"
+          python - <<'PY'
+          import glob, json
+          payload = json.load(open(glob.glob("/tmp/reports/*.json")[0]))
+          score = payload["health"]["score"]
+          if not 0 <= score <= 100:
+              raise SystemExit(f"score out of range: {score}")
+          if not payload["metrics"]:
+              raise SystemExit("report has no metrics")
+          print(f"report ok: score {score}, {len(payload['metrics'])} metrics")
+          PY
+
+      - name: Status page and API respond
+        run: |
+          shms --db /tmp/shms.db --host-label ci serve --port 8080 &
+          for _ in $(seq 1 20); do
+            curl -sf http://127.0.0.1:8080/api/status >/dev/null && break
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:8080/ | grep -q "Server Health" \
+            || { echo "::error::status page did not render"; exit 1; }
+          curl -sf http://127.0.0.1:8080/api/status | grep -q '"health"' \
+            || { echo "::error::api missing health"; exit 1; }
+          echo "status page and API ok"
+
+      - name: check exits 0 or 1, never 2
+        run: |
+          shms --db /tmp/shms.db --host-label ci check --fail-on critical >/dev/null || code=$?
+          test "${code:-0}" -le 1 || { echo "::error::check returned $code"; exit 1; }
+          echo "check contract holds"
